@@ -7,6 +7,7 @@ use statrs::statistics::{Data, Distribution as _, OrderStatistics as _}; // for 
 #[derive(Default, Debug)]
 struct Results {
     online_nodes: usize,
+    actual_stake_online: f64,
     notar_fraction: f64,
     finalized_directly_fraction: f64,
     finalized_fraction: f64,
@@ -21,23 +22,24 @@ fn run_single_trial<R: Rng + ?Sized>(
     loss_prob: f64,
     exp_lambda: f64,
 ) -> Results {
-    // Generate weights ~ Exp(lambda)
+    // Generate stakes ~ Exp(lambda)
     let exp = Exp::new(exp_lambda).unwrap();
-    let mut weights: Vec<f64> = (0..n).map(|_| exp.sample(rng) * 10000.0).collect();
-    let total_weight: f64 = weights.iter().sum();
-    let threshold = 0.6 * total_weight;
-    let stake_online = fraction_stake_online * total_weight;
+    let mut stakes: Vec<f64> = (0..n).map(|_| exp.sample(rng) * 10000.0).collect();
+    let total_stake: f64 = stakes.iter().sum();
+    let threshold = 0.6 * total_stake;
+    let stake_online = fraction_stake_online * total_stake;
 
-    {
+    let online_stake: f64 = {
         // subset of online nodes
-        let mut online_weight = 0.0;
-        weights.retain(|&w| {
-            online_weight += w;
-            online_weight <= stake_online
+        let mut online_stake = 0.0;
+        stakes.retain(|&w| {
+            online_stake += w;
+            online_stake <= stake_online
         });
-    }
+        stakes.iter().sum()
+    };
 
-    let n = weights.len();
+    let n = stakes.len();
     // ---- PHASE 1: notarize vote broadcast ----
     let mut notaries = Vec::with_capacity(n);
     let mut order = Vec::with_capacity(n);
@@ -45,11 +47,11 @@ fn run_single_trial<R: Rng + ?Sized>(
 
     for rx_index in 0..n {
         order.shuffle(rng);
-        // accumulate received weight until threshold
+        // accumulate received stake until threshold
         let mut collected = 0.0;
         for &tx_index in &order {
             if tx_index == rx_index || rng.gen_bool(1.0 - loss_prob) {
-                collected += weights[tx_index];
+                collected += stakes[tx_index];
                 if collected >= threshold {
                     notaries.push(rx_index);
                     break;
@@ -76,14 +78,14 @@ fn run_single_trial<R: Rng + ?Sized>(
 
     // ---- PHASE 3: finalize vote broadcast ----
     // Nodes that got a certificate send "finalize" to everyone.
-    // Receivers collect finalize weights; reaching threshold => finalized.
+    // Receivers collect finalize stake; reaching threshold => finalized.
 
     let mut finalized = Vec::with_capacity(n);
     for rx_index in 0..n {
         let mut collected = 0.0;
         for &tx_index in &received_certificate {
             if tx_index == rx_index || rng.gen_bool(1.0 - loss_prob) {
-                collected += weights[tx_index];
+                collected += stakes[tx_index];
                 if collected >= threshold {
                     finalized.push(rx_index);
                     break;
@@ -103,6 +105,7 @@ fn run_single_trial<R: Rng + ?Sized>(
         }
     }
     Results {
+        actual_stake_online: online_stake / total_stake,
         online_nodes: n,
         notar_fraction: notaries.len() as f64 / n as f64,
         finalized_directly_fraction: finalized.len() as f64 / n as f64,
@@ -115,7 +118,7 @@ fn main() {
     let n: usize = 1000; // number of nodes
     let fraction_stake_online = 0.62; // fraction of stake that is online
     let trials: usize = 1_000_000; // Monte Carlo trials
-    let loss_prob = 0.01; // packet loss
+    let loss_prob = 0.05; // packet loss
     let exp_lambda = 4.0; // exponential rate (lambda) for stake generation
 
     // Parallel Monte Carlo over trials
@@ -129,6 +132,7 @@ fn main() {
         .collect();
 
     let mut avg_nodes_online = 0.0;
+    let mut avg_stake_online = 0.0;
     // Aggregate stats
     let mut notar_fraction_reached = Vec::with_capacity(trials);
     let mut final_directly_fraction_reached = Vec::with_capacity(trials);
@@ -137,11 +141,14 @@ fn main() {
 
     for res in results.iter() {
         avg_nodes_online += res.online_nodes as f64;
+        avg_stake_online += res.actual_stake_online as f64;
+
         notar_fraction_reached.push(res.notar_fraction);
         final_directly_fraction_reached.push(res.finalized_directly_fraction);
         final_fraction_reached.push(res.finalized_fraction);
     }
     avg_nodes_online /= results.len() as f64;
+    avg_stake_online /= results.len() as f64;
 
     let mut notar_fraction_reached = Data::new(notar_fraction_reached);
     let mut final_fraction_reached = Data::new(final_fraction_reached);
@@ -149,7 +156,7 @@ fn main() {
 
     println!(
         "Simulation parameters: cluster size: {n}, trials: {trials}, packet loss: {loss_prob:.3},
-        fraction of stake online: {fraction_stake_online}, average nodes online: {avg_nodes_online:3}",
+        average nodes online: {avg_nodes_online:3}, average stake online {avg_stake_online:3}",
     );
     println!("Fraction of receivers that reached notarize threshold :");
     println!("  mean  = {:}", notar_fraction_reached.mean().unwrap());
