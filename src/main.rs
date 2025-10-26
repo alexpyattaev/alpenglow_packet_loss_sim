@@ -2,10 +2,11 @@ use rand::prelude::*;
 use rand::rngs::SmallRng;
 use rand_distr::Exp;
 use rayon::prelude::*;
-use statrs::statistics::{Data, OrderStatistics as _}; // for percentiles (small helper)
+use statrs::statistics::{Data, Distribution as _, OrderStatistics as _}; // for percentiles (small helper)
 
 #[derive(Default, Debug)]
 struct Results {
+    online_nodes: usize,
     notar_fraction: f64,
     finalized_directly_fraction: f64,
     finalized_fraction: f64,
@@ -35,21 +36,20 @@ fn run_single_trial<R: Rng + ?Sized>(
             online_weight <= stake_online
         });
     }
+
     let n = weights.len();
     // ---- PHASE 1: notarize vote broadcast ----
     let mut notaries = Vec::with_capacity(n);
-    let mut order = Vec::with_capacity(n - 1);
+    let mut order = Vec::with_capacity(n);
+    order.extend(0..n);
 
     for rx_index in 0..n {
-        order.clear();
-        order.extend((0..n).filter(|&i| i != rx_index));
         order.shuffle(rng);
-
         // accumulate received weight until threshold
         let mut collected = 0.0;
-        for &sender in &order {
-            if rng.gen_bool(1.0 - loss_prob) {
-                collected += weights[sender];
+        for &tx_index in &order {
+            if tx_index == rx_index || rng.gen_bool(1.0 - loss_prob) {
+                collected += weights[tx_index];
                 if collected >= threshold {
                     notaries.push(rx_index);
                     break;
@@ -63,12 +63,11 @@ fn run_single_trial<R: Rng + ?Sized>(
     }
 
     // ---- PHASE 2: notar certificate broadcast ----
-    // Each node that receives at least one certificate proceeds to send finalize packets.
     let mut received_certificate = Vec::with_capacity(n);
     for rx_index in 0..n {
-        for &sender in &notaries {
+        for &tx_index in &notaries {
             // either I have a certificate or one was sent to me
-            if sender == rx_index || rng.gen_bool(1.0 - loss_prob) {
+            if tx_index == rx_index || rng.gen_bool(1.0 - loss_prob) {
                 received_certificate.push(rx_index);
                 break; // only one needed
             }
@@ -83,10 +82,7 @@ fn run_single_trial<R: Rng + ?Sized>(
     for rx_index in 0..n {
         let mut collected = 0.0;
         for &tx_index in &received_certificate {
-            if tx_index == rx_index {
-                continue;
-            }
-            if rng.gen_bool(1.0 - loss_prob) {
+            if tx_index == rx_index || rng.gen_bool(1.0 - loss_prob) {
                 collected += weights[tx_index];
                 if collected >= threshold {
                     finalized.push(rx_index);
@@ -107,6 +103,7 @@ fn run_single_trial<R: Rng + ?Sized>(
         }
     }
     Results {
+        online_nodes: n,
         notar_fraction: notaries.len() as f64 / n as f64,
         finalized_directly_fraction: finalized.len() as f64 / n as f64,
         finalized_fraction: received_certificate.len() as f64 / n as f64,
@@ -118,7 +115,7 @@ fn main() {
     let n: usize = 1000; // number of nodes
     let fraction_stake_online = 0.62; // fraction of stake that is online
     let trials: usize = 1_000_000; // Monte Carlo trials
-    let loss_prob = 0.05; // 1% packet loss
+    let loss_prob = 0.01; // packet loss
     let exp_lambda = 4.0; // exponential rate (lambda) for stake generation
 
     // Parallel Monte Carlo over trials
@@ -131,59 +128,54 @@ fn main() {
         })
         .collect();
 
+    let mut avg_nodes_online = 0.0;
     // Aggregate stats
     let mut notar_fraction_reached = Vec::with_capacity(trials);
+    let mut final_directly_fraction_reached = Vec::with_capacity(trials);
     let mut final_fraction_reached = Vec::with_capacity(trials);
     // let mut mean_recv_counts_per_trial = Vec::with_capacity(trials);
 
-    for res in results {
+    for res in results.iter() {
+        avg_nodes_online += res.online_nodes as f64;
         notar_fraction_reached.push(res.notar_fraction);
+        final_directly_fraction_reached.push(res.finalized_directly_fraction);
         final_fraction_reached.push(res.finalized_fraction);
-        // // Only consider receivers that actually reached threshold when computing mean reception count.
-        // let reached_count_vec: Vec<f64> = recv_counts
-        //     .into_iter()
-        //     .filter(|&c| c > 0)
-        //     .map(|c| c as f64)
-        //     .collect();
-
-        // let mean_recv = if reached_count_vec.is_empty() {
-        //     0.0
-        // } else {
-        //     let s: f64 = reached_count_vec.iter().sum();
-        //     s / reached_count_vec.len() as f64
-        // };
-        // mean_recv_counts_per_trial.push(mean_recv);
     }
+    avg_nodes_online /= results.len() as f64;
 
-    // // Summaries
-    // let overall_frac_mean: f64 =
-    //     fraction_reached.iter().sum::<f64>() / fraction_reached.len() as f64;
-    // let overall_mean_recv: f64 =
-    //     mean_recv_counts_per_trial.iter().sum::<f64>() / mean_recv_counts_per_trial.len() as f64;
+    let mut notar_fraction_reached = Data::new(notar_fraction_reached);
+    let mut final_fraction_reached = Data::new(final_fraction_reached);
+    let mut final_directly_fraction_reached = Data::new(final_directly_fraction_reached);
 
-    // percentiles (trial-level) for fraction reached
-    notar_fraction_reached.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    final_fraction_reached.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let mut notar_frac_stats = Data::new(notar_fraction_reached);
-    let mut final_frac_stats = Data::new(final_fraction_reached);
-
-    // let mut mean_recv_data = mean_recv_counts_per_trial.clone();
-    // mean_recv_data.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    // let mut mean_recv_stats = Data::new(mean_recv_data);
-
-    println!("Simulation parameters: N = {n}, trials = {trials}, loss = {loss_prob:.2}",);
+    println!(
+        "Simulation parameters: cluster size: {n}, trials: {trials}, packet loss: {loss_prob:.3},
+        fraction of stake online: {fraction_stake_online}, average nodes online: {avg_nodes_online:3}",
+    );
     println!("Fraction of receivers that reached notarize threshold :");
-    println!("  p999  = {:}", notar_frac_stats.quantile(0.999));
-    println!("  p99999  = {:}", notar_frac_stats.quantile(0.99999));
-    println!("Fraction of receivers that reached finalize threshold :");
-    println!("  p999  = {:}", final_frac_stats.quantile(0.999));
-    println!("  p99999  = {:}", final_frac_stats.quantile(0.99999));
-
-    // println!(
-    //     "Average number of *received* packets among receivers that reached threshold (per trial):"
-    // );
-    // println!("  mean = {overall_mean_recv:.4}",);
-    // println!("  p50  = {:.4}", mean_recv_stats.percentile(50));
-    // println!("  p90  = {:.4}", mean_recv_stats.percentile(90));
-    // println!("  p99  = {:.4}", mean_recv_stats.percentile(99));
+    println!("  mean  = {:}", notar_fraction_reached.mean().unwrap());
+    println!("  median  = {:}", notar_fraction_reached.median());
+    println!("  p99  = {:}", notar_fraction_reached.quantile(0.1));
+    println!("  p999  = {:}", notar_fraction_reached.quantile(0.001));
+    println!("Fraction of receivers that reached finalize threshold via votes:");
+    println!(
+        "  mean  = {:}",
+        final_directly_fraction_reached.mean().unwrap()
+    );
+    println!("  median  = {:}", final_directly_fraction_reached.median());
+    println!(
+        "  p99  = {:}",
+        final_directly_fraction_reached.quantile(0.1)
+    );
+    println!(
+        "  p999  = {:}",
+        final_directly_fraction_reached.quantile(0.001)
+    );
+    println!("Fraction of receivers that reached finalize threshold via certs or votes:");
+    println!("  mean  = {:}", final_fraction_reached.mean().unwrap());
+    println!("  p99  = {:}", final_fraction_reached.quantile(0.1));
+    println!("  p999  = {:}", final_fraction_reached.quantile(0.001));
+    println!(
+        "  fraction of trials that did not fully finalize  = {:4}",
+        final_fraction_reached.iter().filter(|&v| *v < 1.0).count() as f64 / trials as f64
+    );
 }
